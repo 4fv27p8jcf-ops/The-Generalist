@@ -10,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping backend
-        run: curl -s -o /dev/null -w "%{http_code}" https://generalist.onrender.com/search-drugs?q=a
+        run: curl -s -o /dev/null -w "%{http_code}" https://generalist.onrender.com/health

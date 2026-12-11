@@ -1,0 +1,5 @@
+generalist_clean.db
+generalist_clean.db.tmp
+__pycache__/
+*.pyc
+.DS_Store

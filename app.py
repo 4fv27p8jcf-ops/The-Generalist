@@ -26,6 +26,20 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "generalist_clean.db")
 ORAL_ROUTES = {"oral"}
+SYSTEMIC_DDI_ROUTES = {"oral", "injectable", "unknown"}
+PRACTICAL_DDI_SQL = """
+    SELECT salt_or_class_a, salt_or_class_b, severity, gap_hours, mechanism, action
+    FROM ddi_rules
+    WHERE source IN ('curated_opd_v2', 'local_rules', 'crediblemeds_list', 'onc_high_priority', 'world_vista')
+       OR (
+         source = 'interactions_json'
+         AND mechanism NOT LIKE 'Possible % interaction%'
+         AND mechanism NOT LIKE 'OSCAR clinical interaction%'
+         AND mechanism NOT LIKE 'DDInter 2.0 classifies%'
+         AND mechanism NOT LIKE 'High-priority clinical interaction%'
+         AND mechanism NOT LIKE 'Clinical interaction between%'
+       )
+"""
 FREQ_MULT = {"od": 1, "hs": 1, "bd": 2, "tds": 3, "qid": 4}
 FOOD_TAG_NORM = {
     "vitamin k": "leafy_greens",
@@ -107,6 +121,10 @@ def is_oral(route):
     return route in ORAL_ROUTES or route == "unknown"
 
 
+def is_systemic_ddi(route):
+    return route in SYSTEMIC_DDI_ROUTES
+
+
 def _load_tags_by_salt(conn, rule_kind):
     out = {}
     for s_or_c, tag in conn.execute(
@@ -134,9 +152,7 @@ def _get_static_cache(conn):
             return _STATIC_CACHE
         ddi_index = {}
         rank = {"major": 0, "moderate": 1, "minor": 2}
-        for a, b, sev, gap, mech, action in conn.execute(
-            "SELECT salt_or_class_a, salt_or_class_b, severity, gap_hours, mechanism, action FROM ddi_rules"
-        ).fetchall():
+        for a, b, sev, gap, mech, action in conn.execute(PRACTICAL_DDI_SQL).fetchall():
             pair = tuple(sorted([a, b]))
             prev = ddi_index.get(pair)
             if prev is None or rank.get(sev, 2) < rank.get(prev[0], 2):
@@ -306,6 +322,7 @@ def check_interactions_v2(payload):
 
     unknown_drugs = []
     salt_sources = {}
+    ddi_eligible_sources = {}
     food_eligible_sources = {}
     daily_mg_totals = {}  # salt_id -> {"mg": float, "brands": list}
     resolved_brands = []  # (drug_id, brand_name, route, salts_list)
@@ -339,6 +356,8 @@ def check_interactions_v2(payload):
                 brand_salts.append(sid)
             src_obj = {"drug_id": drug_id, "drug_name": brand_name}
             salt_sources.setdefault(sid, []).append(src_obj)
+            if is_systemic_ddi(route):
+                ddi_eligible_sources.setdefault(sid, []).append(src_obj)
             if is_oral(route):
                 food_eligible_sources.setdefault(sid, []).append(src_obj)
                 if mult and val is not None and unit in ("mg", "g", "mcg"):
@@ -411,8 +430,8 @@ def check_interactions_v2(payload):
                 "message": f"Two different medicines belong to the same class ({lbl}: {', '.join(salt_sig)}). Confirm both are intentionally prescribed.",
             })
 
-    # 2. Drug-drug interactions (salt-salt + class-based from 7,258 rules)
-    salts_present = list(salt_sources.keys())
+    # 2. Clinically relevant drug-drug interactions (3-tier severity, systemic routes, no same-FDC self-flags)
+    salts_present = list(ddi_eligible_sources.keys())
     ddi_index = cache["ddi_index"]
 
     drug_drug_interactions = []
@@ -420,6 +439,10 @@ def check_interactions_v2(payload):
     for i in range(len(salts_present)):
         for j in range(i + 1, len(salts_present)):
             sa, sb = salts_present[i], salts_present[j]
+            ids_a = {x["drug_id"] for x in ddi_eligible_sources[sa]}
+            ids_b = {x["drug_id"] for x in ddi_eligible_sources[sb]}
+            if ids_a == ids_b and len(ids_a) == 1:
+                continue  # Both salts come solely from the same single FDC product
             spair = tuple(sorted([sa, sb]))
             if spair in seen_salt_pairs:
                 continue
@@ -433,14 +456,13 @@ def check_interactions_v2(payload):
                             best_hit = hit
             if best_hit:
                 sev, gap, mech, action = best_hit
-                if sev == "minor":
-                    continue
                 seen_salt_pairs.add(spair)
-                api_sev = "severe" if sev == "major" else "moderate"
+                api_sev = "severe" if sev == "major" else ("minor" if sev == "minor" else "moderate")
                 drug_drug_interactions.append({
                     "drugs": [sa, sb],
-                    "brands_involved": {sa: salt_sources[sa], sb: salt_sources[sb]},
+                    "brands_involved": {sa: ddi_eligible_sources[sa], sb: ddi_eligible_sources[sb]},
                     "severity": api_sev,
+                    "severity_tier": sev,
                     "message": mech or f"Possible {api_sev} interaction between {sa} and {sb}.",
                     "action": action or "Confirm with your prescribing doctor before making any changes.",
                 })
@@ -716,10 +738,12 @@ def check_interactions_v2(payload):
 
 def health_v2():
     conn = get_conn()
+    cache = _get_static_cache(conn)
     counts = {
         "brands": conn.execute("SELECT COUNT(*) FROM brands").fetchone()[0],
         "salts": conn.execute("SELECT COUNT(*) FROM salts").fetchone()[0],
         "ddi_rules": conn.execute("SELECT COUNT(*) FROM ddi_rules").fetchone()[0],
+        "practical_ddi_rules": len(cache["ddi_index"]),
         "food_lifestyle_rules": conn.execute("SELECT COUNT(*) FROM food_lifestyle_rules").fetchone()[0],
     }
     conn.close()
